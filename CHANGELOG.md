@@ -4,6 +4,32 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-03
+
+### Added — 加速收敛 / 噪音治理
+
+- **收敛硬闸 (hard gate)**: 同一验证命令 (pytest/npm test/tsc/curl API) 通过达到
+  `convergence.hardGateAfter` 次 (默认 4) 后, 宿主在 `tools/pre-execute` 直接拦截该重复
+  命令, 用记录的上一次 PASS 应答, 并注入 "harness 已判定通过、源码未变、立即交付" 的
+  指令 — 失控的重复验证循环被物理终结, 不再只是"劝告"。源码编辑 (edit/write) 会重置
+  计数并重开闸门; `hardGateAfter: 0` 完全关闭。新增 `recordPass`/`hardGateCheck` 纯函数
+  与 `runtime.convergence.hardGates` 遥测。
+- **`rsi_prune` 工具**: 一键清除存量噪音记录 (占位 fix / 无内容的隔离行) 并报告清除数,
+  用于清理 0.3.2 之前累积的噪音库。
+
+### Changed
+
+- **软提醒提前**: `convergence.repeatThreshold` 默认 3 → 2, 同一验证第 2 次重复通过即
+  注入 SOFT_STEER, 更早刹住"再验一次"。
+
+### Fixed — 噪音记录源头
+
+- **失败兜底不再产生占位教训**: 此前 `captureFromContext` 对任何失败信号都入库,
+  且在没有真实内容时填入占位 fix "re-derive and verify before finalizing" — 实测产生
+  118 条占位记录 + 123 条 verdict-uncertain 噪音 (占库存一半)。现在只有携带真实
+  lesson / fix / 确定性 L1 结果的回合才入库; 原始 trajectory 仍照常记录, 仪表板可见性
+  不受影响。
+
 ## [0.3.1] - 2026-10-25
 
 ### Fixed

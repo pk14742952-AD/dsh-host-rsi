@@ -13,9 +13,40 @@ import {
   normalizeModels,
   isModelActive,
   observeShell,
+  recordPass,
+  hardGateCheck,
   looksPassed,
   classifyCheck,
 } from '../lib/convergence.js';
+
+test('hard gate: intercepts a passing check repeated past the cap, replays prior pass', () => {
+  const s = createState();
+  const cmd = 'npm test';
+  const passText = '1 passed';
+  // Below the cap: no interception.
+  for (let i = 0; i < 3; i += 1) {
+    observeShell(s, cmd, passText, 2, 8);
+    recordPass(s, cmd, passText);
+  }
+  assert.equal(hardGateCheck(s, cmd, 4), null, 'under the cap the gate stays open');
+  // 4th pass reaches the cap -> the NEXT identical command is intercepted.
+  observeShell(s, cmd, passText, 2, 8);
+  recordPass(s, cmd, passText);
+  const gate = hardGateCheck(s, cmd, 4);
+  assert.ok(gate?.intercept, 'at the cap the gate intercepts');
+  assert.equal(gate.priorResult, passText, 'the gate replays the recorded pass');
+  // A different command is not gated.
+  assert.equal(hardGateCheck(s, 'npm run build', 4), null, 'unrelated commands are not gated');
+  // A source edit resets the counter and re-opens the gate.
+  resetState(s);
+  assert.equal(hardGateCheck(s, cmd, 4), null, 'after a source edit the gate re-opens');
+  // hardGateAfter = 0 disables the gate entirely.
+  observeShell(s, cmd, passText, 2, 8);
+  observeShell(s, cmd, passText, 2, 8);
+  observeShell(s, cmd, passText, 2, 8);
+  observeShell(s, cmd, passText, 2, 8);
+  assert.equal(hardGateCheck(s, cmd, 0), null, 'hardGateAfter=0 disables the gate');
+});
 
 test('state: create/reset are idempotent and isolate counters', () => {
   const s = createState();

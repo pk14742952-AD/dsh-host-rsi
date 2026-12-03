@@ -38,16 +38,25 @@ test('nothing to remember -> capture=false', () => {
   assert.equal(r.capture, false);
 });
 
-test('generic tool failure without a self-tag still becomes a visible quarantined lesson', () => {
+test('generic tool failure with NO lesson/fix is NOT persisted (v0.3.2 noise fix)', () => {
+  // A bare failure carrying no actionable guidance is exactly the placeholder noise that
+  // produced 118 "re-derive and verify before finalizing" rows. It must NOT be captured;
+  // the raw trajectory is still written by the caller for dashboard visibility.
   const r = captureFromContext({
     task: { text: 'query the database' },
     answerText: 'the query failed',
     toolResults: [{ name: 'sql', ok: false }],
   });
-  assert.equal(r.capture, true);
-  assert.equal(r.lesson.trusted, false);
-  assert.equal(r.lesson.layer, 'Q');
-  assert.match(r.lesson.summary, /tool failed/);
+  assert.equal(r.capture, false, 'a failure with no real lesson/fix must not enter the index');
+});
+
+test('failure WITH a real self-tag lesson IS captured', () => {
+  const r = captureFromContext({
+    task: { text: 'query the database' },
+    answerText: 'the query failed [VERIFY: REFUTED; conf=0.9; lesson=always parameterize SQL; fix=use bound params]',
+    toolResults: [{ name: 'sql', ok: false }],
+  });
+  assert.equal(r.capture, true, 'a failure carrying a real lesson/fix must be captured');
 });
 
 test('explicit user correction becomes a trusted L3 lesson', () => {

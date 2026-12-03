@@ -22,7 +22,7 @@ import { openStore } from './lib/store.js';
 import { buildSelfCheckInstruction, criticPrompt } from './lib/interrogate.js';
 import { captureFromContext, captureUserCorrection, captureUserInstruction } from './lib/capture.js';
 import { outcomeSignal, shouldCapture, shouldEscalate, criticBudgetOk, isUserCorrection, isUserInstruction, isDurableUserInstruction, isSystemLikeText, projectFromText } from './lib/policy.js';
-import { STRONG_STEER, SOFT_STEER, POLICY_TEXT, commandOf, createState, isModelActive, isShellTool, isSourceEdit, normalizeModels, observeShell, resetState, resultText } from './lib/convergence.js';
+import { STRONG_STEER, SOFT_STEER, HARD_GATE_TEXT, POLICY_TEXT, commandOf, createState, isModelActive, isShellTool, isSourceEdit, normalizeModels, observeShell, recordPass, hardGateCheck, resetState, resultText } from './lib/convergence.js';
 import { classifyLoop, guardCorrectionPrompt, guardFinalChancePrompt, isFileTurn } from './lib/guard.js';
 import { startDashboardServer, rsiWebserverHandler } from './lib/dashboard.js';
 import { snapshot, records as fetchRecords, formatStatusReport } from './lib/status.js';
@@ -138,7 +138,11 @@ const Config = {
     dashboard: { enabled: true, host: '127.0.0.1', port: 0, recent: 15, webserver: true },
     convergence: {
       enabled: true, // ported from dsh-bonsai-fast / pi-extension-convergence
-      repeatThreshold: 3,
+      // v0.3.2 加速收敛: 软提醒提前到第 2 次重复通过 (was 3), 更早刹住"再验一次"的冲动。
+      repeatThreshold: 2,
+      // 硬闸兜底: 同一验证通过达 hardGateAfter 次后, 宿主在 tools/pre-execute 直接拦截
+      // 该重复命令并用上一次 PASS 应答, 从物理上终结失控的重复验证循环。0 = 关闭硬闸。
+      hardGateAfter: 4,
       // Sliding-window size for repeated-pass detection (issue#3 S1: a ring window
       // "cures" repeated-verification loops; a cumulative histogram only "interrupts").
       // Repeat hits within the window trigger SOFT_STEER; older hits outside it do not.
@@ -357,7 +361,7 @@ export function apply(ctx, config = {}) {
     taskChanges: 0,
     skippedCapture: 0,
     blockedNoise: 0,
-    convergence: { steers: 0, strong: 0, soft: 0 },
+    convergence: { steers: 0, strong: 0, soft: 0, hardGates: 0 },
     guard: { fired: 0, retries: 0, rescued: 0, undelivered: 0, finalChances: 0 },
     lastEvent: null,
     lastEventAt: null,
@@ -1065,6 +1069,34 @@ export function apply(ctx, config = {}) {
       ctx.on('tools/pre-execute', (exec, next) => {
         try {
           if (exec?.agent && isSourceEdit(exec.name) && convergenceActiveFor(exec.agent)) resetState(convergenceStateOf(exec.agent));
+          // HARD GATE (v0.3.2 加速收敛兜底): the soft steer only advises and a runaway model
+          // can ignore it. Once a passing validation repeats hardGateAfter times, intercept the
+          // duplicate shell command here and answer with the recorded PASS — the model reads
+          // "harness: already passed, converge now" and physically cannot re-run the same check.
+          if (exec?.agent && isShellTool(exec.name) && convergenceActiveFor(exec.agent)) {
+            const gateAfter = cfg.convergence.hardGateAfter ?? 4;
+            if (gateAfter > 0) {
+              const gate = hardGateCheck(convergenceStateOf(exec.agent), commandOf(exec.arguments), gateAfter);
+              if (gate) {
+                runtime.convergence.hardGates += 1;
+                runtime.convergence.steers += 1;
+                const prior = typeof gate.priorResult === 'string' && gate.priorResult.trim()
+                  ? gate.priorResult.slice(0, 800)
+                  : '(passed)';
+                const context = createNoticeMessage(
+                  [{ type: 'text', text: `${HARD_GATE_TEXT}\n\nPRIOR PASS (${gate.fingerprint}, seen x${gate.count}):\n${prior}` }],
+                  { kind: 'dsh-host-rsi', form: 'notice', summary: 'convergence-hardgate' },
+                );
+                // Answer FOR the model: a synthetic successful result carrying the prior pass,
+                // so downstream turns see a green check and the loop terminates here.
+                return {
+                  content: [{ type: 'text', text: prior }],
+                  additionalContexts: [context],
+                  intercepted: true,
+                };
+              }
+            }
+          }
         } catch { /* never block the tool waterfall */ }
         return next?.();
       });
@@ -1074,7 +1106,11 @@ export function apply(ctx, config = {}) {
         let steer = null;
         try {
           if (exec?.agent && isShellTool(exec.name) && result?.isError !== true && convergenceActiveFor(exec.agent)) {
-            steer = observeShell(convergenceStateOf(exec.agent), commandOf(exec.arguments), resultText(result), cfg.convergence.repeatThreshold, cfg.convergence.windowSize);
+            const state = convergenceStateOf(exec.agent);
+            const cmd = commandOf(exec.arguments);
+            const txt = resultText(result);
+            steer = observeShell(state, cmd, txt, cfg.convergence.repeatThreshold, cfg.convergence.windowSize);
+            recordPass(state, cmd, txt); // remember the pass so the hard gate can replay it
           }
         } catch { /* never block the tool waterfall */ }
         const downstream = await next?.();
@@ -1178,6 +1214,35 @@ export function apply(ctx, config = {}) {
       },
     });
     if (typeof dd === 'function') disposers.push(dd);
+
+    // (8) Noise-pruning tool (v0.3.2). Removes placeholder / contentless lessons that the
+    //     pre-0.3.2 fallback captured: rows whose fix is the empty placeholder or null AND
+    //     that carry no real lesson. Reports how many were pruned. Run once to clean an
+    //     existing rsi-memory; new captures no longer create these rows.
+    const pd = tools.register({
+      name: 'rsi_prune',
+      description: 'Remove noise lessons (placeholder/no-fix quarantine rows) from RSI memory and report how many were pruned.',
+      run: async () => {
+        try {
+          const PLACEHOLDER = /^(re-derive and verify before finalizing|verify tool input\/output before continuing)$/i;
+          const rows = store.list();
+          let pruned = 0;
+          for (const r of rows) {
+            const noRealFix = !r.fix || PLACEHOLDER.test(String(r.fix).trim());
+            const noLesson = !r.summary || /^(observed failure|tool failed):/i.test(String(r.summary).trim());
+            if (noRealFix && noLesson) {
+              store.remove(r.id);
+              pruned += 1;
+            }
+          }
+          store.flushSync();
+          return { ok: true, pruned, remaining: store.list().length };
+        } catch (e) {
+          return { ok: false, error: String(e && e.message) };
+        }
+      },
+    });
+    if (typeof pd === 'function') disposers.push(pd);
   }
 
   // cleanup: best-effort background flush + stop timers; never throw into the host.

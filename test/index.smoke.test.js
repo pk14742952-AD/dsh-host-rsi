@@ -499,8 +499,9 @@ test('convergence hooks steer shells after repeated passing checks and reset on 
   const result = { isError: false, content: [{ type: 'text', text: '1 passed' }] };
   const next = async () => ({ additionalContexts: [] });
   let out;
-  for (let i = 0; i < 3; i += 1) out = await ctx.events['tools/post-execute'](exec, result, next);
-  assert.equal(out?.additionalContexts?.[0]?.content?.[0]?.text, SOFT_STEER, 'third repeated pass should soft-steer');
+  // v0.3.2: soft steer fires at the 2nd repeated pass (repeatThreshold 2), earlier than before.
+  for (let i = 0; i < 2; i += 1) out = await ctx.events['tools/post-execute'](exec, result, next);
+  assert.equal(out?.additionalContexts?.[0]?.content?.[0]?.text, SOFT_STEER, 'second repeated pass should soft-steer');
   // Regression: the steer context MUST be an identified user-role message
   // (id + role + content[] + source.kind). A bare {content, source} object
   // corrupts the stored session on persist ("lacks an identified message").
@@ -586,7 +587,8 @@ test('convergence defaults apply to every model, including Flash/API shells', as
   const result = { isError: false, content: [{ type: 'text', text: '1 passed' }] };
   const next = async () => ({ additionalContexts: [] });
   let out;
-  for (let i = 0; i < 3; i += 1) out = await ctx.events['tools/post-execute'](exec, result, next);
+  // v0.3.2: soft steer fires at the 2nd repeated pass (repeatThreshold 2).
+  for (let i = 0; i < 2; i += 1) out = await ctx.events['tools/post-execute'](exec, result, next);
   assert.equal(out?.additionalContexts?.[0]?.content?.[0]?.text, SOFT_STEER, 'default config must steer non-27b models too');
   // Regression: identified user-message shape on the Flash path too.
   const steerMsg = out?.additionalContexts?.[0];
